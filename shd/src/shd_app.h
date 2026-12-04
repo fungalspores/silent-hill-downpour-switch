@@ -4,7 +4,12 @@
 
 #include "native_p2/p2_native_system.h"
 #include <filesystem>
+#include <fstream>
+#include <sstream>
 #include <string>
+
+#include <fmt/format.h>
+#include <toml++/toml.hpp>
 
 #include <rex/cvar.h>
 #include <rex/filesystem.h>
@@ -59,6 +64,79 @@ class ShdApp : public rex::ReXApp {
 
   // The extracted disc lives in game/ next to the NRO (sdmc:/switch/shd-nx/game).
   // The guest image is mapped by now and the game has not run yet: patch its code here.
+  void OnPostLoadXexImage() override { WriteAchievementNames(); }
+
+  // PortZone reads the achievement names from <user data>/achievements/names.toml; the unlock
+  // state itself is in <user data>/achievements/<TitleID>.toml. The XDBF inside default.xex is
+  // the only place the labels live, so write them out here, once the game is loaded.
+  void WriteAchievementNames() const {
+    if (!runtime() || !runtime()->kernel_state()) return;
+    const auto* ks = runtime()->kernel_state();
+    const rex::system::util::XdbfGameData db = ks->title_xdbf();
+    if (!db.is_valid()) return;
+    const auto entries = db.GetAchievements();
+    if (entries.empty()) return;
+
+    struct Lang { rex::system::XLanguage id; const char* key; };
+    static constexpr Lang kLangs[] = {
+        {rex::system::XLanguage::kEnglish, "english"},
+        {rex::system::XLanguage::kGerman, "german"},
+        {rex::system::XLanguage::kFrench, "french"},
+        {rex::system::XLanguage::kSpanish, "spanish"},
+        {rex::system::XLanguage::kItalian, "italian"},
+    };
+
+    toml::table root;
+    root.insert("title_id", fmt::format("{:08X}", ks->title_id()));
+    toml::array list;
+    for (const auto& entry : entries) {
+      toml::table table;
+      table.insert("id", int64_t(uint16_t(entry.id)));
+      table.insert("gamerscore", int64_t(uint16_t(entry.gamerscore)));
+      for (const Lang& lang : kLangs) {
+        if (db.title(lang.id).empty()) continue;  // not one of the game's languages
+        table.insert(std::string("label_") + lang.key,
+                     db.GetStringTableEntry(lang.id, uint16_t(entry.label_id)));
+        table.insert(std::string("description_") + lang.key,
+                     db.GetStringTableEntry(lang.id, uint16_t(entry.description_id)));
+        table.insert(std::string("locked_") + lang.key,
+                     db.GetStringTableEntry(lang.id, uint16_t(entry.unachieved_id)));
+      }
+      list.push_back(std::move(table));
+    }
+    root.insert("achievements", std::move(list));
+
+    std::ostringstream text;
+    text << "# The game's achievements, for PortZone (written from default.xex at each start).\n\n"
+         << root << "\n";
+    const std::filesystem::path path = user_data_root() / "achievements" / "names.toml";
+    {
+      std::ifstream in(path, std::ios::binary);
+      std::ostringstream old;
+      if (in) old << in.rdbuf();
+      if (in && old.str() == text.str()) return;
+    }
+    std::error_code ec;
+    std::filesystem::create_directories(path.parent_path(), ec);
+    std::filesystem::path tmp = path;
+    tmp += ".tmp";
+    {
+      std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+      out << text.str();
+      if (!out.good()) {
+        REXLOG_WARN("could not write {}", tmp.string());
+        return;
+      }
+    }
+    std::filesystem::remove(path, ec);
+    std::filesystem::rename(tmp, path, ec);
+    if (ec) {
+      REXLOG_WARN("could not rename {} into place: {}", tmp.string(), ec.message());
+      return;
+    }
+    REXLOG_INFO("{} achievements written to {}", entries.size(), path.string());
+  }
+
   void OnPreLaunchModule() override {
     ShdApplyGamePatches(REX_KERNEL_MEMORY()->virtual_membase());
   }
